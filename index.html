@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Incognito Detector — ES5 Demo (Raw + Adjusted)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body { font-family: Arial, sans-serif; margin: 24px; line-height: 1.45; }
+    h1 { margin: 0 0 12px; }
+    .result { margin-top: 16px; padding: 14px; border: 1px solid #ccc; border-radius: 6px; background: #fafafa; }
+    .status-true { color: #c0392b; font-weight: bold; }
+    .status-false { color: #27ae60; font-weight: bold; }
+    table { border-collapse: collapse; margin-top: 14px; width: 100%; max-width: 880px; }
+    th, td { border: 1px solid #e0e0e0; padding: 6px 10px; text-align: left; font-size: 14px; }
+    th { background: #f0f0f0; }
+    .notes { margin-top: 10px; font-size: 13px; color: #555; }
+    code { background: #f5f5f5; padding: 1px 4px; border-radius: 3px; }
+  </style>
+</head>
+<body>
+  <h1>Incognito Mode Detection</h1>
+  <div class="notes">
+    Weights are equal across <em>eligible</em> checks. Raw confidence is a straight average. Adjusted confidence suppresses known false positives (e.g., quota-only hits on mobile/OEM Chromium; quota on Safari).
+  </div>
+  <div id="output" class="result">Detecting…</div>
+
+  <script>
+    // -----------------------------
+    // Global "Enum" for quota thresholds (bytes)
+    // Tune here without touching the detector logic.
+    // -----------------------------
+    (function (global) {
+      var IncognitoQuota = {
+        // Primary Chromium incognito cap heuristic (~120MB)
+        CHROMIUM_INCOGNITO_MAX: 120 * 1024 * 1024,
+
+        // If quota is below this on mobile/OEM Chromium, it's noisy.
+        // Adjusted confidence will ignore quota when it's the ONLY positive.
+        MOBILE_SUSPICIOUS_MAX: 512 * 1024 * 1024,
+
+        // Safari quota is inconsistent; adjusted confidence ignores it anyway,
+        // but we keep a reference threshold for debugging views.
+        SAFARI_SUSPICIOUS_MAX: 256 * 1024 * 1024
+      };
+      global.IncognitoQuota = IncognitoQuota;
+    })(this);
+
+    // -----------------------------
+    // ES5 Promise-based detector
+    // -----------------------------
+    (function (global) {
+
+      function detect() {
+        return new Promise(function (resolve) {
+          var ua = navigator.userAgent || "";
+          var browserName = "Unknown";
+
+          if (/Firefox/i.test(ua)) browserName = "Firefox";
+          else if (/Edg/i.test(ua)) browserName = "Edge";
+          else if (/OPR/i.test(ua)) browserName = "Opera";
+          else if (/Brave/i.test(ua)) browserName = "Brave";
+          else if (/SamsungBrowser/i.test(ua)) browserName = "Samsung Internet";
+          else if (/MiuiBrowser/i.test(ua)) browserName = "MIUI Browser";
+          else if (/VivoBrowser/i.test(ua)) browserName = "Vivo Browser";
+          else if (/HeytapBrowser/i.test(ua)) browserName = "Heytap Browser";
+          else if (/wv/i.test(ua)) browserName = "WebView";
+          else if (/Chrome/i.test(ua)) browserName = "Chrome";
+          else if (/Safari/i.test(ua) && !/Chrome|Chromium|Edg|OPR/i.test(ua)) browserName = "Safari";
+
+          var isMobileLike = /(Android|iPhone|iPad|Mobile|wv|SamsungBrowser|MiuiBrowser|VivoBrowser|HeytapBrowser)/i.test(ua);
+
+          // Each check: { eligible: bool, result: bool|null, meta?: any }
+          var checks = {
+            quota:        { eligible: false, result: null, meta: null }, // true => looks private
+            indexedDB:    { eligible: false, result: null, meta: null },
+            localStorage: { eligible: false, result: null, meta: null },
+            fileSystem:   { eligible: false, result: null, meta: null },
+            serviceWorker:{ eligible: false, result: null, meta: null }
+          };
+
+          function finalize() {
+            // Raw confidence: equal weight across eligible checks
+            var eligibleCount = 0, positives = 0;
+            for (var k in checks) {
+              if (checks[k].eligible) {
+                eligibleCount++;
+                if (checks[k].result === true) positives++;
+              }
+            }
+            var rawConfidence = (eligibleCount > 0) ? (positives / eligibleCount) * 100 : 0;
+
+            // Adjusted confidence: reduce known false positives
+            var adjEligible = eligibleCount;
+            var adjPositives = positives;
+            var notes = [];
+
+            // Helper: was quota the ONLY positive?
+            var quotaOnlyPositive = false;
+            if (checks.quota.eligible && checks.quota.result === true) {
+              var otherPos = 0;
+              for (var k2 in checks) {
+                if (k2 !== "quota" && checks[k2].eligible && checks[k2].result === true) otherPos++;
+              }
+              quotaOnlyPositive = (otherPos === 0);
+            }
+
+            // Rule 1: Safari — ignore quota entirely in adjusted
+            if (browserName === "Safari" && checks.quota.eligible) {
+              if (checks.quota.result === true) { adjPositives--; }
+              adjEligible--;
+              notes.push("Ignored quota on Safari for adjusted confidence");
+            }
+
+            // Rule 2: Mobile/OEM Chromium — if ONLY quota is positive, ignore quota
+            var chromiumLike = /(Chrome|Edg|OPR|Brave|Samsung Internet|MIUI Browser|Vivo Browser|Heytap Browser|WebView)/.test(browserName);
+            if (chromiumLike && isMobileLike && quotaOnlyPositive && checks.quota.eligible) {
+              if (checks.quota.result === true) { adjPositives--; }
+              adjEligible--;
+              notes.push("Ignored quota-only positive on mobile/OEM Chromium (likely false positive)");
+            }
+
+            // (Optional) Rule 3: Firefox — keep both IndexedDB + ServiceWorker; no special suppression
+
+            var adjustedConfidence = (adjEligible > 0) ? (adjPositives / adjEligible) * 100 : rawConfidence;
+            var isPrivate = adjustedConfidence >= 50;
+
+            resolve({
+              isPrivate: isPrivate,
+              rawConfidence: Math.round(rawConfidence),
+              adjustedConfidence: Math.round(adjustedConfidence),
+              browserName: browserName,
+              checks: checks,
+              adjustmentNotes: notes
+            });
+          }
+
+          // --- Checks ---
+          function checkQuota(cb) {
+            if (navigator.storage && navigator.storage.estimate) {
+              checks.quota.eligible = true;
+              navigator.storage.estimate().then(function (res) {
+                var q = (res && typeof res.quota === "number") ? res.quota : 0;
+                checks.quota.meta = { quotaBytes: q };
+                // Positive (private-like) if quota < CHROMIUM_INCOGNITO_MAX
+                checks.quota.result = q > 0 && q < (window.IncognitoQuota ? window.IncognitoQuota.CHROMIUM_INCOGNITO_MAX : 120 * 1024 * 1024);
+                cb();
+              })["catch"](function () { cb(); });
+            } else { cb(); }
+          }
+
+          function checkIndexedDB(cb) {
+            try {
+              checks.indexedDB.eligible = true;
+              var req = indexedDB.open("incognito-test");
+              req.onerror = function () {
+                checks.indexedDB.result = true;
+                cb();
+              };
+              req.onsuccess = function () {
+                try { req.result.close(); indexedDB.deleteDatabase("incognito-test"); } catch (e) {}
+                checks.indexedDB.result = false;
+                cb();
+              };
+            } catch (e) {
+              checks.indexedDB.result = true;
+              cb();
+            }
+          }
+
+          function checkLocalStorage(cb) {
+            try {
+              checks.localStorage.eligible = true;
+              localStorage.setItem("incognito-test", "1");
+              localStorage.removeItem("incognito-test");
+              checks.localStorage.result = false;
+            } catch (e) {
+              checks.localStorage.result = true;
+            }
+            cb();
+          }
+
+          function checkFileSystem(cb) {
+            if (window.webkitRequestFileSystem) {
+              checks.fileSystem.eligible = true;
+              window.webkitRequestFileSystem(
+                0, 100,
+                function () { checks.fileSystem.result = false; cb(); },
+                function () { checks.fileSystem.result = true; cb(); }
+              );
+            } else { cb(); }
+          }
+
+          function checkServiceWorker(cb) {
+            if (browserName === "Firefox") {
+              checks.serviceWorker.eligible = true;
+              try {
+                if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+                  navigator.serviceWorker.getRegistrations()
+                    .then(function () { checks.serviceWorker.result = false; cb(); })
+                    .catch(function () { checks.serviceWorker.result = true; cb(); });
+                  return;
+                }
+              } catch (e) { checks.serviceWorker.result = true; }
+            }
+            cb();
+          }
+
+          // Browser-aware task list
+          var tasks = [];
+          if (/Chrome|Edg|OPR|Brave|SamsungBrowser|MiuiBrowser|VivoBrowser|HeytapBrowser/i.test(ua)) {
+            tasks = [checkQuota, checkFileSystem];
+          } else if (browserName === "Safari") {
+            tasks = [checkLocalStorage, checkIndexedDB, checkQuota];
+          } else if (browserName === "Firefox") {
+            tasks = [checkIndexedDB, checkServiceWorker];
+          } else {
+            // Generic fallback
+            tasks = [checkQuota, checkIndexedDB, checkLocalStorage];
+          }
+
+          // Run sequentially (ES5 style)
+          (function run(i) {
+            if (i < tasks.length) tasks[i](function () { run(i + 1); });
+            else finalize();
+          })(0);
+        });
+      }
+
+      global.IncognitoDetector = { detect: detect };
+
+    })(this);
+
+    // -----------------------------
+    // Render
+    // -----------------------------
+    IncognitoDetector.detect().then(function (res) {
+      var out = document.getElementById("output");
+      var html = "";
+
+      html += "<strong>Browser:</strong> " + res.browserName + "<br>";
+      html += "<strong>Private mode?</strong> "
+           + (res.isPrivate ? "<span class='status-true'>YES</span>" : "<span class='status-false'>NO</span>")
+           + " &nbsp; "
+           + "(Adjusted: " + res.adjustedConfidence + "% | Raw: " + res.rawConfidence + "%)";
+
+      // Quota thresholds display (for transparency)
+      if (window.IncognitoQuota) {
+        html += "<div class='notes'>"
+             + "Quota thresholds (bytes): "
+             + "<code>CHROMIUM_INCOGNITO_MAX=" + window.IncognitoQuota.CHROMIUM_INCOGNITO_MAX + "</code>, "
+             + "<code>MOBILE_SUSPICIOUS_MAX=" + window.IncognitoQuota.MOBILE_SUSPICIOUS_MAX + "</code>, "
+             + "<code>SAFARI_SUSPICIOUS_MAX=" + window.IncognitoQuota.SAFARI_SUSPICIOUS_MAX + "</code>"
+             + "</div>";
+      }
+
+      // Checks table
+      html += "<table><tr><th>Check</th><th>Eligible</th><th>Result</th><th>Meta</th></tr>";
+      for (var key in res.checks) {
+        var c = res.checks[key];
+        var meta = "";
+        if (key === "quota" && c.meta && typeof c.meta.quotaBytes === "number") {
+          meta = "quotaBytes=" + c.meta.quotaBytes;
+        }
+        html += "<tr>"
+              + "<td>" + key + "</td>"
+              + "<td>" + c.eligible + "</td>"
+              + "<td>" + (c.result === null ? "N/A" : c.result) + "</td>"
+              + "<td>" + meta + "</td>"
+              + "</tr>";
+      }
+      html += "</table>";
+
+      // Adjustment notes
+      if (res.adjustmentNotes && res.adjustmentNotes.length) {
+        html += "<div class='notes'><strong>Adjustment notes:</strong><ul>";
+        for (var i = 0; i < res.adjustmentNotes.length; i++) {
+          html += "<li>" + res.adjustmentNotes[i] + "</li>";
+        }
+        html += "</ul></div>";
+      }
+
+      out.innerHTML = html;
+    });
+  </script>
+</body>
+</html>
